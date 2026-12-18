@@ -243,7 +243,13 @@ export class YouTubeMusic implements MusicPlayer {
   waitingSince = 0;
   private player: YTPlayer | null = null;
   private playerId = '';
-  private readyResolve: (() => void) | null = null;
+  /**
+   * O player só ganha os métodos (playVideo, setVolume...) depois do onReady.
+   * Antes disso qualquer chamada quebra, então tudo passa por esta marca.
+   */
+  private ready = false;
+  /** Espera do onReady do player que está sendo criado (um segundo prepare reaproveita). */
+  private readyPromise: Promise<void> | null = null;
   private stateListeners = new Set<(s: number) => void>();
   private errorListeners = new Set<(code: number) => void>();
   private want: 'tocar' | 'parar' = 'parar';
@@ -274,32 +280,36 @@ export class YouTubeMusic implements MusicPlayer {
 
   setVolume(v: number): void {
     this.volume = Math.round(Math.max(0, Math.min(1, v)) * 100);
-    if (this.player && !this.fadeTimer) this.player.setVolume(this.volume);
+    if (this.player && this.ready && !this.fadeTimer) this.player.setVolume(this.volume);
   }
 
   get duration(): number {
-    const d = this.player?.getDuration() ?? 0;
+    const d = this.ready ? (this.player?.getDuration() ?? 0) : 0;
     return d > 0 ? d : Number.POSITIVE_INFINITY;
   }
 
   /** Posição do vídeo informada pelo player. */
   rawTime(): number | null {
-    if (!this.player) return null;
+    if (!this.player || !this.ready) return null;
     const t = this.player.getCurrentTime();
     return Number.isFinite(t) ? t : null;
   }
 
   private async ensurePlayer(videoId: string): Promise<YTPlayer> {
     const YT = await loadYouTubeApi();
-    if (this.player && this.playerId === videoId) return this.player;
-    if (this.player && this.playerId !== videoId) {
+    // Um prepare anterior ainda está criando o player: espera ele ficar pronto em vez de
+    // usar (ou criar de novo) um player sem métodos.
+    if (this.player && !this.ready && this.readyPromise) await this.readyPromise;
+    if (this.player && this.ready && this.playerId === videoId) return this.player;
+    if (this.player && this.ready) {
       this.playerId = videoId;
-      const ready = new Promise<void>((r) => (this.readyResolve = r));
-      this.player.cueVideoById({ videoId });
+      let cued!: () => void;
+      const ready = new Promise<void>((r) => (cued = r));
       // o cue não chama onReady de novo: espera o estado "pronto" (5)
       const unsub = this.onState((s) => {
-        if (s === YT_STATE.pronto) this.readyResolve?.();
+        if (s === YT_STATE.pronto) cued();
       });
+      this.player.cueVideoById({ videoId });
       await Promise.race([ready, sleep(4000)]);
       unsub();
       return this.player;
@@ -309,7 +319,10 @@ export class YouTubeMusic implements MusicPlayer {
     const slot = document.createElement('div');
     host.replaceChildren(slot);
     this.playerId = videoId;
-    const ready = new Promise<void>((r) => (this.readyResolve = r));
+    this.ready = false;
+    let resolveReady!: () => void;
+    const ready = new Promise<void>((r) => (resolveReady = r));
+    this.readyPromise = ready;
     this.player = new YT.Player(slot, {
       videoId,
       width: '100%',
@@ -324,7 +337,11 @@ export class YouTubeMusic implements MusicPlayer {
         origin: location.origin,
       },
       events: {
-        onReady: () => this.readyResolve?.(),
+        onReady: () => {
+          this.ready = true;
+          this.readyPromise = null;
+          resolveReady();
+        },
         onStateChange: (e) => this.handleState(e.data),
         onError: (e) => this.handleError(e.data),
       },
@@ -422,7 +439,7 @@ export class YouTubeMusic implements MusicPlayer {
       this.estado = 'erro';
       if (!this.erro) this.erro = err instanceof Error ? err.message : 'O YouTube não respondeu.';
       try {
-        this.player?.pauseVideo();
+        if (this.ready) this.player?.pauseVideo();
       } catch {
         // player quebrado: nada a fazer
       }
@@ -437,7 +454,7 @@ export class YouTubeMusic implements MusicPlayer {
     return new Promise<void>((resolve, reject) => {
       const check = (): boolean => {
         const p = this.player;
-        if (!p) return false;
+        if (!p || !this.ready) return false;
         const t = p.getCurrentTime();
         return p.getPlayerState() === YT_STATE.tocando && p.getDuration() > 0 && t >= start - 1;
       };
@@ -476,7 +493,7 @@ export class YouTubeMusic implements MusicPlayer {
 
   play(position = 0, rate = 1): void {
     const p = this.player;
-    if (!p || !this.clock) return;
+    if (!p || !this.ready || !this.clock) return;
     this.stopFade();
     p.setVolume(this.volume);
     this.want = 'tocar';
@@ -494,7 +511,7 @@ export class YouTubeMusic implements MusicPlayer {
   }
 
   pause(): void {
-    if (!this.player || this.want === 'parar') return;
+    if (!this.player || !this.ready || this.want === 'parar') return;
     this.want = 'parar';
     this.waitingStart = false;
     if (this.clock) this.clock.hold(this.clock.position());
@@ -502,7 +519,7 @@ export class YouTubeMusic implements MusicPlayer {
   }
 
   resume(): void {
-    if (!this.player || !this.clock || this.want === 'tocar') return;
+    if (!this.player || !this.ready || !this.clock || this.want === 'tocar') return;
     this.want = 'tocar';
     // volta exatamente do ponto em que o relógio parou
     this.seekTarget = this.clock.position();
@@ -515,12 +532,12 @@ export class YouTubeMusic implements MusicPlayer {
   setRate(rate: number): void {
     this.wantRate = rate;
     this.clock?.setRate(rate);
-    this.player?.setPlaybackRate(rate);
+    if (this.ready) this.player?.setPlaybackRate(rate);
   }
 
   fadeOut(seconds: number): void {
     const p = this.player;
-    if (!p || this.fadeTimer) return;
+    if (!p || !this.ready || this.fadeTimer) return;
     const t0 = this.wall();
     const v0 = this.volume;
     this.fadeTimer = window.setInterval(() => {
@@ -533,7 +550,7 @@ export class YouTubeMusic implements MusicPlayer {
   private stopFade(restore = true): void {
     if (this.fadeTimer) window.clearInterval(this.fadeTimer);
     this.fadeTimer = 0;
-    if (restore) this.player?.setVolume(this.volume);
+    if (restore && this.ready) this.player?.setVolume(this.volume);
   }
 
   /** Para tudo e esconde o player. O player continua criado para a próxima música abrir rápido. */
@@ -545,9 +562,9 @@ export class YouTubeMusic implements MusicPlayer {
     this.buffering = false;
     this.stopFade();
     try {
-      this.player?.pauseVideo();
+      if (this.ready) this.player?.pauseVideo();
     } catch {
-      // ignora: player ainda carregando
+      // ignora: player quebrado
     }
     this.clock?.hold();
     this.clock = null;
