@@ -11,7 +11,7 @@ test('etapa 6: o progresso continua depois de recarregar a página', async ({ pa
 
   await page.reload();
   await page.waitForFunction(() => document.body.dataset.cena === 'inicio');
-  await page.goto('/?sim=1');
+  await page.goto('/jogar/?sim=1');
   await page.waitForFunction(() => document.body.dataset.cena === 'inicio');
   await clicarBotao(page, 'comecar');
   await esperarCena(page, 'menu');
@@ -44,6 +44,8 @@ test('etapa 6: as 5 músicas aparecem com cadeado e a demonstração é jogável
     { id: 'o-som-da-nossa-voz', toca: false },
     { id: 'letal', toca: false },
     { id: 'nao-tem-perdao', toca: false },
+    { id: 'ensaio-brisa', toca: true },
+    { id: 'ensaio-festa', toca: true },
   ]);
   await apontar(page, 'jogar');
   await esperarCena(page, 'musicas');
